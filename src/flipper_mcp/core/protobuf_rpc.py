@@ -731,25 +731,65 @@ class ProtobufRPC:
 
     async def storage_write(self, path: str, content: bytes) -> bool:
         import asyncio
+        timeout = max(5.0, len(content) / 512 * 0.1 + 3.0)
         try:
-            return await asyncio.wait_for(self._storage_write_internal(path, content), timeout=3.0)
+            return await asyncio.wait_for(self._storage_write_internal(path, content), timeout=timeout)
         except Exception:
             return False
 
     async def _storage_write_internal(self, path: str, content: bytes) -> bool:
+        """
+        Write a file to Flipper storage using the chunked protocol.
+
+        Follows the official Flipper RPC protocol for storage_write:
+        - All chunks share one command_id
+        - Every chunk's WriteRequest carries the path
+        - has_next=True for all chunks except the last
+        - Only the final chunk yields a response from the device
+        """
         try:
-            main_request = flipper_pb2.Main()
-            main_request.command_id = self._get_next_command_id()
-            main_request.has_next = False
+            await self._ensure_rpc_session_started()
+            chunk_size = 512
+            data_len = len(content)
+            command_id = self._get_next_command_id()
 
-            req = storage_pb2.WriteRequest()
-            req.path = path
-            f = storage_pb2.File()
-            f.data = content
-            req.file.CopyFrom(f)
-            main_request.storage_write_request.CopyFrom(req)
+            if data_len == 0:
+                # Empty file: single message
+                main_request = flipper_pb2.Main()
+                main_request.command_id = command_id
+                main_request.has_next = False
+                req = storage_pb2.WriteRequest()
+                req.path = path
+                req.file.data = b""
+                main_request.storage_write_request.CopyFrom(req)
+                resp = await self._send_rpc_message(main_request)
+                return bool(resp and resp.command_status == flipper_pb2.CommandStatus.OK)
 
-            main_response = await self._send_rpc_message(main_request)
-            return bool(main_response and main_response.command_status == flipper_pb2.CommandStatus.OK)
+            chunks = [content[i:i + chunk_size] for i in range(0, data_len, chunk_size)]
+            for idx, chunk_data in enumerate(chunks):
+                is_last = (idx == len(chunks) - 1)
+                main_request = flipper_pb2.Main()
+                main_request.command_id = command_id
+                main_request.has_next = not is_last
+
+                req = storage_pb2.WriteRequest()
+                req.path = path
+                req.file.data = chunk_data
+                main_request.storage_write_request.CopyFrom(req)
+
+                message_data = main_request.SerializeToString()
+                frame = self._encode_varint(len(message_data)) + message_data
+                await self.transport.send(frame)
+
+                if is_last:
+                    # Device writes all buffered chunks to SD then ACKs — allow enough time
+                    rx_timeout = max(3.0, len(chunks) * 0.05 + 2.0)
+                    main_response = await self._receive_main_message(timeout=rx_timeout)
+                    return bool(
+                        main_response
+                        and main_response.command_status == flipper_pb2.CommandStatus.OK
+                    )
+
+            return False
         except Exception:
             return False
